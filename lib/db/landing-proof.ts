@@ -38,6 +38,10 @@ const FEATURED_PRODUCT_LIMIT = 8;
 // Gate candidates are over-fetched, then filtered: most shops will not pass.
 const SHOP_CANDIDATE_POOL = 60;
 const PRODUCT_CANDIDATE_POOL = 48;
+// The gate needs FEATURED_SHOP_GATE.minProductsWithPhotos real photos. Read
+// a bounded sample of photographed products per shop, with headroom for
+// stock or placeholder images, instead of every product and every image.
+const PHOTO_SAMPLE_PER_SHOP = 12;
 
 /** Active shops that count as independent proof: not deny-listed, not operator-owned. */
 function independentShopWhere(): Prisma.ShopWhereInput {
@@ -66,8 +70,11 @@ async function loadShopCandidates(where: Prisma.ShopWhereInput, take?: number) {
         where: { role: "OWNER" },
         select: { user: { select: { clerkId: true } } },
       },
+      _count: { select: { products: { where: publishedProduct } } },
       products: {
-        where: publishedProduct,
+        where: { ...publishedProduct, images: { some: {} } },
+        orderBy: [{ createdAt: "desc" }, { id: "asc" }],
+        take: PHOTO_SAMPLE_PER_SHOP,
         select: {
           images: {
             orderBy: [{ position: "asc" }, { id: "asc" }],
@@ -77,14 +84,21 @@ async function loadShopCandidates(where: Prisma.ShopWhereInput, take?: number) {
         },
       },
     },
-    orderBy: [{ isFeaturedShop: "desc" }, { isVerified: "desc" }, { createdAt: "asc" }],
+    // Larger catalogues first, so the earliest (often test) shops do not
+    // fill the candidate pool ahead of real ones.
+    orderBy: [
+      { isFeaturedShop: "desc" },
+      { isVerified: "desc" },
+      { products: { _count: "desc" } },
+      { createdAt: "asc" },
+    ],
     ...(take ? { take } : {}),
   });
 
-  return shops.map(({ products, users, ...shop }) => ({
+  return shops.map(({ products, users, _count, ...shop }) => ({
     ...shop,
     isOperatorOwned: users.some((owner) => adminIds.includes(owner.user.clerkId)),
-    productCount: products.length,
+    productCount: _count.products,
     productImageUrls: products.map((product) => product.images[0]?.url ?? null),
   }));
 }
@@ -102,7 +116,7 @@ export const getLandingPlatformStats = unstable_cache(
     const [shopCount, productCount, orderCount, cityCounts] = await Promise.all([
       db.shop.count({ where: shop }),
       db.product.count({ where: { isActive: true, shop } }),
-      db.order.count({ where: { shop } }),
+      db.order.count({ where: { shop, deletedAt: null } }),
       db.shop.groupBy({
         by: ["city"],
         where: { ...shop, city: { not: null } },
