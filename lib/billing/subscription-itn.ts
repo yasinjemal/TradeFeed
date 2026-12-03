@@ -35,6 +35,12 @@ export interface SubscriptionItnInput {
   paymentStatus: string | undefined;
   /** Plan slug parsed from m_payment_id ("{shopId}:{planSlug}") */
   incomingPlanSlug: string;
+  /**
+   * True when m_payment_id actually named the plan. Subscriptions created
+   * before March 2026 carry only the shop id, and the webhook then assumes
+   * a plan, so the slug cannot be trusted to identify the subscription.
+   */
+  incomingPlanExplicit?: boolean;
   /** Monthly price of that plan in cents (0 when the plan is unknown) */
   incomingPlanPriceCents: number;
   /** PayFast subscription token from the notification, if any */
@@ -122,10 +128,34 @@ export function decideSubscriptionItn(input: SubscriptionItnInput): Subscription
       return { type: "IGNORE", reason: "cancellation is for a superseded subscription" };
     }
 
+    // No token to compare. If the notification names a plan the shop is
+    // no longer on, it is the replaced subscription being cancelled after
+    // an upgrade. Applying it would cancel the plan the seller just paid
+    // for, and the next debit would then be treated as "charged after
+    // cancel" and stopped at PayFast.
+    if (!incomingToken && input.incomingPlanExplicit && input.incomingPlanSlug !== current.plan.slug) {
+      return { type: "IGNORE", reason: "cancellation without a token names a plan the shop is not on" };
+    }
+
     return { type: "MARK_CANCELLED" };
   }
 
   return { type: "IGNORE", reason: `unhandled payment_status: ${paymentStatus ?? "missing"}` };
+}
+
+/**
+ * Data to merge when an admin or a manual EFT approval puts a shop back on
+ * a paid plan. A CANCELLED row's PayFast subscription has already been
+ * stopped (cancelling now waits for PayFast to confirm), so its token is
+ * dead. Kept, it would make the re-activated row look PayFast-billed: the
+ * seller could never cancel (PayFast refuses a dead token) and checkout
+ * would only offer upgrades. A row that is still ACTIVE keeps its token,
+ * because that subscription may still be billing.
+ */
+export function forgetStoppedPayFastToken(
+  status: string | null | undefined,
+): { payfastToken?: null } {
+  return status === "CANCELLED" ? { payfastToken: null } : {};
 }
 
 /**

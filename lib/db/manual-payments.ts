@@ -7,6 +7,7 @@
 
 import { db } from "@/lib/db";
 import { recordShopSubscriptionStarted } from "@/lib/analytics/seller-lifecycle";
+import { forgetStoppedPayFastToken } from "@/lib/billing/subscription-itn";
 
 // ══════════════════════════════════════════════════════════════
 // Manual Payment Methods (Admin CRUD)
@@ -128,7 +129,7 @@ export async function approveUpgradeRequest(
 ) {
   const subscription = await db.subscription.findUnique({
     where: { id: subscriptionId },
-    select: { requestedPlanSlug: true, shopId: true },
+    select: { requestedPlanSlug: true, shopId: true, status: true },
   });
 
   if (!subscription?.requestedPlanSlug) {
@@ -155,6 +156,7 @@ export async function approveUpgradeRequest(
       status: "ACTIVE",
       currentPeriodStart: now,
       currentPeriodEnd: periodEnd,
+      ...forgetStoppedPayFastToken(subscription.status),
       // Mark upgrade as approved
       upgradeStatus: "APPROVED",
       adminNote: adminNote ?? null,
@@ -217,6 +219,11 @@ export async function adminSetShopPlan(
   const periodEnd = new Date();
   periodEnd.setMonth(periodEnd.getMonth() + 1);
 
+  const existing = await db.subscription.findUnique({
+    where: { shopId },
+    select: { status: true },
+  });
+
   // Upsert — create subscription if it doesn't exist, update if it does
   const updatedSubscription = await db.subscription.upsert({
     where: { shopId },
@@ -234,6 +241,7 @@ export async function adminSetShopPlan(
       status: "ACTIVE",
       currentPeriodStart: now,
       currentPeriodEnd: periodEnd,
+      ...forgetStoppedPayFastToken(existing?.status),
       // Clear any pending upgrade request
       upgradeStatus: "NONE",
       requestedPlanSlug: null,

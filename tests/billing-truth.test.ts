@@ -49,7 +49,9 @@ const PAID_PLANS = PLANS.filter((p) => p.priceMonthly > 0);
 // ── Source scan ──────────────────────────────────────────────
 
 /** "R299/mo", "R2,999/year", "R9.83 a day", "R99 per month" … */
-const PERIOD_PRICE = /R\s?(\d[\d,]*(?:\.\d+)?)\s*(?:\/|\bper\s+|\ba\s+)\s*(mo|month|yr|year|day)\b/gi;
+// Case-sensitive on purpose: with /i, the "r" in "for 3/day" or "per 2/month"
+// read as a rand price and failed CI on text that names no plan.
+const PERIOD_PRICE = /\bR\s?(\d[\d,]*(?:\.\d+)?)\s*(?:\/|\bper\s+|\ba\s+)\s*(mo|month|yr|year|day)\b/g;
 
 /**
  * Files still allowed to type a plan price into a string. Their

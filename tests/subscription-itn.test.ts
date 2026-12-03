@@ -15,6 +15,7 @@ import assert from "node:assert/strict";
 import {
   canStartCheckout,
   decideSubscriptionItn,
+  forgetStoppedPayFastToken,
   type CurrentSubscriptionState,
   type SubscriptionItnInput,
 } from "@/lib/billing/subscription-itn";
@@ -166,6 +167,27 @@ describe("CANCELLED", () => {
   test("a cancellation without a token still applies to a PayFast-billed plan", () => {
     assert.deepEqual(decideSubscriptionItn(cancelled(undefined, sub())), { type: "MARK_CANCELLED" });
   });
+
+  test("a token-less cancellation that names the shop's own plan applies", () => {
+    const action = decideSubscriptionItn({ ...cancelled(undefined, sub()), incomingPlanExplicit: true });
+    assert.deepEqual(action, { type: "MARK_CANCELLED" });
+  });
+
+  test("after an upgrade, a token-less cancellation of the old plan must NOT cancel the new one", () => {
+    // Starter → Pro: PayFast's cancel notice for the replaced Starter
+    // subscription arrives without a token.
+    const upgraded = sub({ plan: PRO, payfastToken: T_PRO });
+    const action = decideSubscriptionItn({ ...cancelled(undefined, upgraded), incomingPlanExplicit: true });
+    assert.equal(action.type, "IGNORE");
+  });
+
+  test("an old payment id with no plan in it cannot be told apart, so it still applies", () => {
+    // Subscriptions created before March 2026 use m_payment_id = shopId,
+    // and the webhook assumes a plan. That guess must not block a real cancel.
+    const upgraded = sub({ plan: PRO, payfastToken: T_PRO });
+    const action = decideSubscriptionItn({ ...cancelled(undefined, upgraded), incomingPlanExplicit: false });
+    assert.deepEqual(action, { type: "MARK_CANCELLED" });
+  });
 });
 
 describe("other statuses", () => {
@@ -195,5 +217,26 @@ describe("canStartCheckout", () => {
 
   test("a plan paid by manual EFT can move to PayFast at any price", () => {
     assert.equal(canStartCheckout(sub({ plan: PRO, payfastToken: null }), PRO.priceInCents), true);
+  });
+});
+
+describe("forgetStoppedPayFastToken (admin and manual EFT re-activation)", () => {
+  test("a cancelled row's dead PayFast token is cleared when it is re-activated", () => {
+    assert.deepEqual(forgetStoppedPayFastToken("CANCELLED"), { payfastToken: null });
+  });
+
+  test("an active row keeps its token: that subscription may still be billing", () => {
+    assert.deepEqual(forgetStoppedPayFastToken("ACTIVE"), {});
+  });
+
+  test("no existing row changes nothing", () => {
+    assert.deepEqual(forgetStoppedPayFastToken(undefined), {});
+    assert.deepEqual(forgetStoppedPayFastToken(null), {});
+  });
+
+  test("once cleared, the seller can cancel without PayFast and buy any plan", () => {
+    const reactivated = sub({ status: "ACTIVE", plan: PRO, ...forgetStoppedPayFastToken("CANCELLED") });
+    assert.equal(reactivated.payfastToken, null);
+    assert.equal(canStartCheckout(reactivated, STARTER.priceInCents), true);
   });
 });

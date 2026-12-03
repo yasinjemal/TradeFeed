@@ -392,6 +392,7 @@ async function handleSubscriptionPayment(
   const action = decideSubscriptionItn({
     paymentStatus,
     incomingPlanSlug,
+    incomingPlanExplicit: planSlug !== null,
     incomingPlanPriceCents: incomingPlan?.priceInCents ?? 0,
     incomingToken: token,
     current,
