@@ -376,7 +376,7 @@ describe("carrying the chosen plan", () => {
 
   test("a seller without a shop is onboarded first, and the plan is remembered", () => {
     assert.deepEqual(choosePlanDestination({ plan: "starter", shopSlug: null }), {
-      path: "/create-shop",
+      path: "/get-started",
       rememberPlan: "starter",
     });
   });

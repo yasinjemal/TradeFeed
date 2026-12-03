@@ -1,3 +1,4 @@
+import { sellerCta } from "@/lib/config/seller-cta";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { Check } from "lucide-react";
@@ -16,7 +17,9 @@ const FROM_PRICE = planPricePerMonth("starter");
 const PAGE_TITLE = `TradeFeed Pricing — Free to Start, Plans from ${FROM_PRICE}`;
 
 export const metadata: Metadata = {
-  title: PAGE_TITLE,
+  // The root layout appends the brand — don't repeat it here. The Open Graph
+  // title below is not templated, so it keeps the brand.
+  title: `Pricing — Free to Start, Plans from ${FROM_PRICE}`,
   description:
     `Honest pricing in rand: Free (20 products, 10 AI listings/month), Starter ${planPrice("starter")}, Pro ${planPrice("pro")}, Pro AI ${planPrice("pro-ai")}. No hidden fees, no card to start, cancel anytime.`,
   alternates: { canonical: `${APP_URL}/pricing` },
@@ -82,8 +85,9 @@ export default function PricingPage() {
               ))}
             </ul>
             <TfButton asChild fullWidth variant={plan.popular ? "primary" : "secondary"} className="mt-5">
-              {/* The chosen plan survives sign-up: see choosePlanHref / app/choose-plan. */}
-              <Link href={choosePlanHref(plan.slug)}>
+              {/* Free uses the one seller sign-up path. A paid plan survives
+                  sign-up: see choosePlanHref / app/choose-plan. */}
+              <Link href={plan.priceMonthly === 0 ? sellerCta().href : choosePlanHref(plan.slug)}>
                 {plan.priceMonthly === 0 ? "Start free" : `Choose ${plan.name}`}
               </Link>
             </TfButton>

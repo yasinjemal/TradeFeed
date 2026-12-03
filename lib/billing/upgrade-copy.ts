@@ -19,6 +19,7 @@ import {
   planPricePerMonth,
   type PlanSlug,
 } from "@/lib/billing/plans";
+import { SELLER_ONBOARDING_PATH } from "@/lib/config/seller-cta";
 
 /**
  * Billing page URL. Pass the plan the seller was just pitched so the
@@ -77,9 +78,8 @@ export function choosePlanDestination(input: {
   if (input.shopSlug) {
     return { path: billingHref(input.shopSlug, input.plan), rememberPlan: null };
   }
-  // /create-shop is the long-standing onboarding entry and forwards to
-  // whichever onboarding flow is current.
-  return { path: "/create-shop", rememberPlan: input.plan };
+  // The one onboarding flow; /create-shop only redirects there now.
+  return { path: SELLER_ONBOARDING_PATH, rememberPlan: input.plan };
 }
 
 /**
