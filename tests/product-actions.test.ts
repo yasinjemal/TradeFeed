@@ -5,6 +5,7 @@ import {
   updateProductAction,
   type ProductActionDeps,
 } from "@/app/actions/product";
+import { listingFormData } from "@/lib/products/create-listing";
 
 function buildBaseDeps(): ProductActionDeps {
   return {
@@ -108,6 +109,7 @@ test("createProductAction saves a draft and says so when there is no price", asy
   assert.equal(result.draftReason, "missing_price");
   assert.equal(result.variantCount, 0);
   assert.equal(result.isFirstProduct, false, "a hidden draft is not a first live product");
+  assert.equal(result.priceInCents, undefined, "no price was saved");
   assert.match(result.warning ?? "", /saved as a draft/);
 
   // The product is created hidden and never published.
@@ -144,7 +146,7 @@ test("createProductAction still attaches the photo to a draft with no price", as
 
 // ── A price that cannot be saved is a form error, not a product ─────
 
-for (const badPrice of ["0", "-5", "abc", "12abc", "1000000"]) {
+for (const badPrice of ["0", "-5", "abc", "12abc", "1000000", "1,5,0", "150.", ",5"]) {
   test(`createProductAction rejects the price "${badPrice}" without creating anything`, async () => {
     const { deps, callsTo } = buildRecordingDeps();
 
@@ -206,6 +208,25 @@ test("createProductAction publishes a priced listing and reports it live", async
     "live",
   );
 });
+
+// ── Prices as South Africans write them ─────────────────────────────
+
+for (const [typed, cents] of [
+  ["R1,500.00", 150000],
+  ["1 500", 150000],
+  ["1.500,00", 150000],
+  ["1,50", 150],
+] as const) {
+  test(`createProductAction saves "${typed}" as ${cents} cents`, async () => {
+    const { deps, callsTo } = buildRecordingDeps();
+
+    const result = await createProductAction("shop-slug", null, listingForm({ priceInRands: typed }), deps);
+
+    assert.equal(result.status, "live");
+    assert.equal(result.priceInCents, cents, "the result reports the price that was saved");
+    assert.equal((callsTo("createVariant")[0]!.args[2] as { priceInRands: number }).priceInRands, cents);
+  });
+}
 
 test("createProductAction defaults blank stock to 1 so a new listing is not sold out", async () => {
   const { deps, callsTo } = buildRecordingDeps();
@@ -361,6 +382,91 @@ test("createProductAction rejects unreadable sizes without creating anything", a
   assert.equal(result.success, false);
   assert.ok(result.fieldErrors?.sizes?.[0]);
   assert.equal(callsTo("createProduct").length, 0);
+});
+
+// ── Sizes without a price: refused, never dropped ───────────────────
+
+const SIX_SIZES = JSON.stringify(
+  ["S", "M", "L", "XL", "2XL", "3XL"].map((size, i) => ({ size, stock: String(i + 1) })),
+);
+
+for (const isActive of [false, true]) {
+  test(`createProductAction refuses sizes with no price instead of saving a draft without them (isActive: ${isActive})`, async () => {
+    const { deps, callsTo } = buildRecordingDeps();
+
+    const form = listingForm({ sizes: SIX_SIZES, ...PHOTO });
+    if (!isActive) form.delete("isActive");
+    const result = await createProductAction("shop-slug", null, form, deps);
+
+    assert.equal(result.success, false);
+    assert.match(result.fieldErrors?.priceInRands?.[0] ?? "", /Add a price to save your sizes/);
+    assert.equal(result.productId, undefined);
+    // Nothing is half-saved: no product, no options, no photo.
+    assert.equal(callsTo("createProduct").length, 0);
+    assert.equal(callsTo("batchCreateVariants").length, 0);
+    assert.equal(callsTo("createVariant").length, 0);
+    assert.equal(callsTo("addProductImage").length, 0);
+  });
+}
+
+test("createProductAction saves every size on a hidden draft once it has a price", async () => {
+  const { deps, callsTo } = buildRecordingDeps();
+
+  const form = listingForm({ priceInRands: "1,500", sizes: SIX_SIZES });
+  form.delete("isActive");
+  const result = await createProductAction("shop-slug", null, form, deps);
+
+  assert.equal(result.success, true);
+  assert.equal(result.status, "draft");
+  assert.equal(result.draftReason, "hidden_by_seller");
+  assert.equal(result.variantCount, 6);
+  assert.equal(result.priceInCents, 150000);
+  const [batch] = callsTo("batchCreateVariants");
+  assert.deepEqual(
+    (batch!.args[2] as { size: string; stock: number; priceInCents: number }[]).map((v) => [v.size, v.stock, v.priceInCents]),
+    [
+      ["S", 1, 150000],
+      ["M", 2, 150000],
+      ["L", 3, 150000],
+      ["XL", 4, 150000],
+      ["2XL", 5, 150000],
+      ["3XL", 6, 150000],
+    ],
+  );
+  assert.equal(callsTo("updateProduct").length, 0, "a hidden draft is not published");
+});
+
+// ── The screen's form data, end to end ──────────────────────────────
+
+test("createProductAction saves the toggles and categories the screen submits", async () => {
+  const { deps, callsTo } = buildRecordingDeps();
+
+  const form = listingFormData({
+    name: "Red Fleece Hoodie",
+    description: "",
+    priceInRands: "R1 500",
+    stock: "3",
+    sizes: [],
+    globalCategoryId: "clx0global0000000000000001",
+    categoryId: "clx0shopcat000000000000001",
+    option1Label: "Size",
+    option2Label: "Color",
+    minWholesaleQty: "6",
+    wholesaleOnly: true,
+    isActive: false,
+    aiGenerated: false,
+    photo: null,
+  });
+  const result = await createProductAction("shop-slug", null, form, deps);
+
+  assert.equal(result.status, "draft");
+  assert.equal(result.draftReason, "hidden_by_seller", "switched off on screen stays off");
+  assert.equal(callsTo("updateProduct").length, 0);
+  const created = callsTo("createProduct")[0]!.args[0] as Record<string, unknown>;
+  assert.equal(created.wholesaleOnly, true);
+  assert.equal(created.globalCategoryId, "clx0global0000000000000001");
+  assert.equal(created.categoryId, "clx0shopcat000000000000001");
+  assert.equal(created.minWholesaleQty, 6);
 });
 
 // ── Draft for honest reasons other than a missing price ─────────────

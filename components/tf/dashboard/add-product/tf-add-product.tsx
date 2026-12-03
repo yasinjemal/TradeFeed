@@ -51,7 +51,10 @@ import { compressImage } from "@/lib/images/compress-image";
 import { MIN_LISTING_DESCRIPTION_LENGTH } from "@/lib/marketplace/listing-readiness";
 import {
   MAX_CREATE_SIZES,
+  MAX_PRICE_INPUT_LENGTH,
   draftListingReadiness,
+  listingFormData,
+  parseRandPrice,
   type ListingPhoto,
   type ReadinessKey,
 } from "@/lib/products/create-listing";
@@ -133,17 +136,6 @@ const ERROR_FIELDS: { name: string; id: string; insideMore: boolean }[] = [
   { name: "option2Label", id: "option2Label", insideMore: true },
   { name: "minWholesaleQty", id: "minWholesaleQty", insideMore: true },
 ];
-
-function cleanPrice(value: string): string {
-  let cleaned = value.replace(/[^\d.,]/g, "");
-  const separator = cleaned.search(/[.,]/);
-  if (separator !== -1) {
-    cleaned =
-      cleaned.slice(0, separator + 1) +
-      cleaned.slice(separator + 1).replace(/[.,]/g, "").slice(0, 2);
-  }
-  return cleaned.slice(0, 9);
-}
 
 function Toggle({
   id,
@@ -227,14 +219,17 @@ function AddProductForm({
     description: "",
     descriptionByAi: false,
   });
+  // The price exactly as typed. It is read by parseRandPrice, never
+  // filtered as the seller types, so nothing is quietly reinterpreted.
   const [price, setPrice] = React.useState("");
+  const [priceTouched, setPriceTouched] = React.useState(false);
   const [stock, setStock] = React.useState("1");
   const [sizes, setSizes] = React.useState<SizeEntry[]>([]);
   const [category, setCategory] = React.useState<CategoryChoice | null>(null);
   const [labels, setLabels] = React.useState({ option1: "Size", option2: "Color", edited: false });
   const [isActive, setIsActive] = React.useState(true);
-  // Controlled on purpose: React resets uncontrolled fields after a form
-  // action, which would silently wipe these when the server returns an error.
+  // Every field is controlled, and the form data is built from this
+  // state on submit (see `submit`), so what is sent is what is shown.
   const [shopCategoryId, setShopCategoryId] = React.useState("");
   const [minWholesaleQty, setMinWholesaleQty] = React.useState("1");
   const [wholesaleOnly, setWholesaleOnly] = React.useState(false);
@@ -295,8 +290,11 @@ function AddProductForm({
   const option2Label = labels.edited ? labels.option2 : preset.option2Label;
 
   // ── Derived ─────────────────────────────────────────────
-  const priceValue = Number.parseFloat(price.replace(",", "."));
-  const hasPrice = Number.isFinite(priceValue) && priceValue > 0;
+  // The same parser the server uses, so the preview, the publish
+  // button and the saved price always agree.
+  const priceCheck = parseRandPrice(price);
+  const hasPrice = priceCheck.status === "ok";
+  const priceInCents = priceCheck.status === "ok" ? priceCheck.cents : null;
   const realSizes = sizes.map((entry) => ({
     size: entry.size,
     stock: entry.stock.trim() === "" ? 1 : Number.parseInt(entry.stock, 10) || 0,
@@ -312,7 +310,7 @@ function AddProductForm({
 
   const readiness = draftListingReadiness({
     hasPhoto: photo.phase === "ready",
-    priceInRands: price.replace(",", "."),
+    priceInRands: price,
     totalStock,
     description: text.description,
     hasMarketplaceCategory: Boolean(chosenCategory),
@@ -327,9 +325,15 @@ function AddProductForm({
         ? ai.phase === "writing"
           ? "Reading your photo…"
           : "Add a name to publish"
-        : isActive && !hasPrice
-          ? "Add a price to publish"
-          : null;
+        : priceCheck.status === "error"
+          ? isActive
+            ? "Fix the price to publish"
+            : "Fix the price to save"
+          : isActive && !hasPrice
+            ? "Add a price to publish"
+            : !hasPrice && sizes.length > 0
+              ? "Add a price to save your sizes"
+              : null;
   const canSubmit = !isPending && blocker === null;
   const submitLabel = isActive
     ? nameOk
@@ -356,7 +360,7 @@ function AddProductForm({
             descriptionByAi: false,
           });
         }
-        if (typeof saved.price === "string") setPrice(cleanPrice(saved.price));
+        if (typeof saved.price === "string") setPrice(saved.price.slice(0, MAX_PRICE_INPUT_LENGTH));
         if (typeof saved.stock === "string") setStock(saved.stock.replace(/\D/g, "").slice(0, 6));
         if (Array.isArray(saved.sizes)) {
           setSizes(
@@ -606,6 +610,37 @@ function AddProductForm({
     else openField("description", true);
   };
 
+  // ── Submit ──────────────────────────────────────────────
+  // Not `<form action={formAction}>`: React 19 resets such a form after
+  // every submission, errors included, and the reset puts controlled
+  // toggles and selects back to their first-rendered values without
+  // re-rendering. A retry would then send those stale DOM values (a
+  // listing switched off could go live). Here the data comes from state,
+  // and with no form action there is no automatic reset at all.
+  const submit = (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!canSubmit) return; // e.g. still uploading the photo
+    aiAbortRef.current?.abort();
+    setPriceTouched(true);
+    const formData = listingFormData({
+      name: text.name,
+      description: text.description,
+      priceInRands: price,
+      stock,
+      sizes,
+      globalCategoryId: chosenCategory?.id ?? "",
+      categoryId: shopCategoryId,
+      option1Label,
+      option2Label,
+      minWholesaleQty,
+      wholesaleOnly,
+      isActive,
+      aiGenerated,
+      photo: uploadedPhoto,
+    });
+    React.startTransition(() => formAction(formData));
+  };
+
   // ════════════════════════════════════════════════════════
   // RESULT — what the server says happened
   // ════════════════════════════════════════════════════════
@@ -617,13 +652,14 @@ function AddProductForm({
         catalogUrl={catalogUrl}
         productId={state.productId}
         name={text.name}
-        priceInRands={price}
+        priceInCents={state.priceInCents}
         status={state.status ?? "draft"}
         draftReason={state.draftReason}
         photo={state.photo ?? "none"}
         uploadedPhoto={uploadedPhoto}
         imageId={state.imageId}
         variantCount={state.variantCount ?? 0}
+        sizeCount={sizes.length}
         isFirstProduct={Boolean(state.isFirstProduct)}
         onAddAnother={onAddAnother}
       />
@@ -634,6 +670,18 @@ function AddProductForm({
   // FORM
   // ════════════════════════════════════════════════════════
   const fieldError = (field: string) => state?.fieldErrors?.[field]?.[0];
+  // The price is checked here with the server's own parser: once the field
+  // has been left (or the server objected), the message follows the typing.
+  // A price that now reads fine clears a stale server message.
+  const serverPriceError = fieldError("priceInRands");
+  const priceError =
+    priceCheck.status === "error"
+      ? priceTouched || serverPriceError
+        ? priceCheck.message
+        : undefined
+      : priceCheck.status === "empty"
+        ? serverPriceError
+        : undefined;
   const writingName = ai.phase === "writing" && text.name === "";
   const creditLabel = aiAllowance.unlimited
     ? "AI listings included"
@@ -643,8 +691,7 @@ function AddProductForm({
 
   return (
     <form
-      action={formAction}
-      onSubmit={() => aiAbortRef.current?.abort()}
+      onSubmit={submit}
       className="mx-auto w-full max-w-xl space-y-4 pb-32 text-tf-ink md:pb-0"
       noValidate
     >
@@ -657,12 +704,7 @@ function AddProductForm({
         </p>
       </header>
 
-      {/* Everything the server needs that is not a visible field */}
-      <input type="hidden" name="imageUrl" value={uploadedPhoto?.url ?? ""} />
-      <input type="hidden" name="imageKey" value={uploadedPhoto?.key ?? ""} />
-      <input type="hidden" name="imageName" value={uploadedPhoto?.name ?? ""} />
-      <input type="hidden" name="sizes" value={sizes.length > 0 ? JSON.stringify(sizes) : ""} />
-      {aiGenerated && <input type="hidden" name="aiGenerated" value="on" />}
+      {/* The photo, sizes and AI flag are sent from state by `submit`. */}
 
       {/* ── 1. Photo ─────────────────────────────────────── */}
       <section aria-label="Product photo" className={CARD}>
@@ -945,12 +987,14 @@ function AddProductForm({
                 id="priceInRands"
                 name="priceInRands"
                 value={price}
-                onChange={(event) => setPrice(cleanPrice(event.target.value))}
+                onChange={(event) => setPrice(event.target.value)}
+                onBlur={() => setPriceTouched(true)}
                 inputMode="decimal"
+                maxLength={MAX_PRICE_INPUT_LENGTH}
                 placeholder="0.00"
                 disabled={isPending}
-                aria-invalid={fieldError("priceInRands") ? true : undefined}
-                aria-describedby={fieldError("priceInRands") ? "price-error" : undefined}
+                aria-invalid={priceError ? true : undefined}
+                aria-describedby={priceError ? "price-error" : undefined}
                 enterKeyHint="done"
                 autoComplete="off"
                 className={cn(FIELD, "pl-9 font-medium tabular-nums")}
@@ -978,9 +1022,9 @@ function AddProductForm({
             </div>
           )}
         </div>
-        {fieldError("priceInRands") && (
+        {priceError && (
           <p id="price-error" role="alert" className="text-sm text-tf-error">
-            {fieldError("priceInRands")}
+            {priceError}
           </p>
         )}
         {fieldError("stock") && (
@@ -998,7 +1042,7 @@ function AddProductForm({
         <PriceSuggestionHint
           shopSlug={shopSlug}
           globalCategoryId={chosenCategory?.id ?? ""}
-          onPick={(suggested) => setPrice(cleanPrice(suggested))}
+          onPick={(suggested) => setPrice(suggested)}
         />
 
         <div id="add-product-sizes" tabIndex={-1} className="border-t border-tf-stone-100 pt-4 outline-none">
@@ -1018,7 +1062,7 @@ function AddProductForm({
       {/* ── 3. What buyers get, and what the marketplace wants ── */}
       <TfBuyersSee
         name={text.name}
-        priceInRands={price}
+        priceInCents={priceInCents}
         imageUrl={previewUrl}
         shopName={shopName}
         optionLabel={option1Label}

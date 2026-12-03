@@ -9,13 +9,13 @@
 //   - which uploaded photo may be attached
 //   - whether the listing ends up live or as a draft, and why
 //   - the marketplace readiness checklist ("4 of 5 ready")
+//   - the exact form data the screen submits
 //
 // The rule that matters most: the action reports what actually
 // happened. A listing is "live" only when it is active AND has a
 // priced option buyers can order.
 // ============================================================
 
-import { variantCreateSchema } from "@/lib/validation/product";
 import { isPlaceholderOption } from "@/lib/products/buyer-options";
 import { isUploadThingUrl } from "@/lib/video/parse";
 import { MIN_LISTING_DESCRIPTION_LENGTH } from "@/lib/marketplace/listing-readiness";
@@ -28,6 +28,115 @@ export const MAX_CREATE_SIZES = 20;
 export const DEFAULT_CREATE_STOCK = 1;
 const MAX_STOCK = 999_999;
 const MAX_SIZE_LABEL = 20;
+
+// ── Price ───────────────────────────────────────────────────
+
+/** The most one option can cost: R999 999, the same ceiling as variantCreateSchema. */
+export const MAX_PRICE_CENTS = 99_999_900;
+/** Longest price the field accepts. "R 1 000 000,00" is 14 characters. */
+export const MAX_PRICE_INPUT_LENGTH = 20;
+/** Shown when sizes were added but there is no price to save them with. */
+export const SIZES_NEED_PRICE =
+  "Add a price to save your sizes, or remove the sizes to save a draft without them.";
+
+export type RandPriceResult =
+  | { status: "empty" }
+  | { status: "ok"; cents: number }
+  | { status: "error"; message: string };
+
+// A thousands group never starts with 0: "0,500" could be R0.50 or R500.
+const GROUPED_BY_COMMA = /^[1-9]\d{0,2}(?:,\d{3})+$/;
+const GROUPED_BY_DOT = /^[1-9]\d{0,2}(?:\.\d{3})+$/;
+
+function isGrouped(value: string, separator: string): boolean {
+  return (separator === "," ? GROUPED_BY_COMMA : GROUPED_BY_DOT).test(value);
+}
+
+/**
+ * Read a rand price the way South African sellers write one, as
+ * integer cents.
+ *
+ *   "1500", "1 500", "1,500", "1.500", "R1,500"   → R1 500.00
+ *   "1500.00", "1500,00", "1,500.00", "1.500,00"  → R1 500.00
+ *   "1,50", "1.5"                                 → R1.50
+ *
+ * - A leading "R" and every kind of space (non-breaking and thin
+ *   spaces too) are ignored.
+ * - With both "," and ".", the last one is the decimal separator and
+ *   the other groups thousands.
+ * - With only one kind, a separator followed by exactly three digits
+ *   groups thousands (every occurrence must be); a single separator
+ *   followed by one or two digits is the decimal separator.
+ * - Anything else ("1,5,0", "1.2.3", "150.", ",5") is an error that
+ *   quotes what was typed. A price is never quietly reinterpreted.
+ *
+ * Used by the create screen and by createProductAction, so the
+ * preview, the publish button and the saved price always agree.
+ */
+export function parseRandPrice(raw: string): RandPriceResult {
+  const typed = raw.trim();
+  if (typed === "") return { status: "empty" };
+
+  const shown = typed.length > 24 ? `${typed.slice(0, 24)}…` : typed;
+  const unreadable: RandPriceResult = {
+    status: "error",
+    message: `We could not read "${shown}" as a price. Type it like 1500 or 149.99.`,
+  };
+
+  // \s covers non-breaking (U+00A0), thin (U+2009) and narrow (U+202F) spaces.
+  const compact = typed.replace(/\s+/g, "").replace(/^[Rr]/, "");
+  if (/^-[\d.,]+$/.test(compact)) {
+    return { status: "error", message: `"${shown}" is below zero. Enter a price above R0.` };
+  }
+  if (!/^[\d.,]+$/.test(compact)) return unreadable;
+
+  const commas = compact.split(",").length - 1;
+  const dots = compact.split(".").length - 1;
+  let whole: string;
+  let fraction = "";
+
+  if (commas === 0 && dots === 0) {
+    whole = compact;
+  } else if (commas > 0 && dots > 0) {
+    // Both kinds: the last one is the decimal separator.
+    const decimalAt = Math.max(compact.lastIndexOf(","), compact.lastIndexOf("."));
+    const decimal = compact[decimalAt]!;
+    const thousands = decimal === "," ? "." : ",";
+    const grouped = compact.slice(0, decimalAt);
+    fraction = compact.slice(decimalAt + 1);
+    if (grouped.includes(decimal) || !/^\d{1,2}$/.test(fraction) || !isGrouped(grouped, thousands)) {
+      return unreadable;
+    }
+    whole = grouped.split(thousands).join("");
+  } else {
+    // One kind only: thousands when every group after it has 3 digits,
+    // decimal when there is one separator followed by 1 or 2 digits.
+    const separator = commas > 0 ? "," : ".";
+    const parts = compact.split(separator);
+    if (parts.length === 2 && /^\d+$/.test(parts[0]!) && /^\d{1,2}$/.test(parts[1]!)) {
+      whole = parts[0]!;
+      fraction = parts[1]!;
+    } else if (isGrouped(compact, separator)) {
+      whole = parts.join("");
+    } else {
+      return unreadable;
+    }
+  }
+
+  const wholeDigits = whole.replace(/^0+(?=\d)/, "");
+  const tooHigh: RandPriceResult = {
+    status: "error",
+    message: `"${shown}" is more than R999 999. Enter a price up to R999 999.`,
+  };
+  if (wholeDigits.length > 9) return tooHigh;
+
+  const cents = Number(wholeDigits) * 100 + Number(fraction.padEnd(2, "0"));
+  if (cents <= 0) {
+    return { status: "error", message: `"${shown}" is not a price buyers can pay. Enter a price above R0.` };
+  }
+  if (cents > MAX_PRICE_CENTS) return tooHigh;
+  return { status: "ok", cents };
+}
 
 // ── Pricing + sizes ─────────────────────────────────────────
 
@@ -64,40 +173,63 @@ function parseStock(raw: unknown): number | null {
  * Turn the create screen's price, stock and size chips into the
  * variants that will be saved.
  *
- * - No price  → `pricing: null` (the caller saves a draft).
- * - Bad price → field errors; nothing should be saved.
- * - Sizes     → one variant per size, each with its own stock.
- * - No sizes  → one placeholder variant using the single stock field.
+ * - No price, no sizes → `pricing: null` (the caller saves a draft).
+ * - No price, sizes    → a field error. A size cannot be saved without
+ *   a price (priceInCents is required, and a R0 option would be
+ *   orderable the moment the product is switched on), and dropping
+ *   the sizes silently would lose what the seller typed.
+ * - Bad price          → field errors; nothing should be saved.
+ * - Sizes              → one variant per size, each with its own stock.
+ * - No sizes           → one placeholder variant using the single stock field.
  */
 export function parseListingPricing(raw: {
   priceInRands: string;
   stock: string;
   sizes: string;
 }): ListingPricingResult {
-  const price = raw.priceInRands.trim();
-  if (price === "") return { ok: true, pricing: null };
-
-  // Strict on purpose: parseFloat would quietly read "149,99" as R149
-  // and "12abc" as R12, and the seller would never know.
-  if (!/^\d+(?:[.,]\d+)?$/.test(price)) {
-    return { ok: false, fieldErrors: { priceInRands: ["Enter a price in rands, for example 149.99"] } };
+  const price = parseRandPrice(raw.priceInRands);
+  if (price.status === "error") {
+    return { ok: false, fieldErrors: { priceInRands: [price.message] } };
   }
-  const priced = variantCreateSchema
-    .pick({ priceInRands: true })
-    .safeParse({ priceInRands: price.replace(",", ".") });
-  if (!priced.success) {
-    return {
-      ok: false,
-      fieldErrors: { priceInRands: [priced.error.issues[0]?.message ?? "Enter a valid price"] },
-    };
-  }
-  const priceInCents = priced.data.priceInRands;
 
-  // ── Sizes (optional) ──────────────────────────────────────
+  const sized = parseListingSizes(raw.sizes);
+  if (!sized.ok) return sized;
+  const variants = sized.variants;
+
+  if (price.status === "empty") {
+    if (variants.length > 0) {
+      return { ok: false, fieldErrors: { priceInRands: [SIZES_NEED_PRICE] } };
+    }
+    return { ok: true, pricing: null };
+  }
+  const priceInCents = price.cents;
+
+  if (variants.length > 0) {
+    return { ok: true, pricing: { priceInCents, variants, hasRealSizes: true } };
+  }
+
+  const singleStock = parseStock(raw.stock);
+  if (singleStock === null) {
+    return { ok: false, fieldErrors: { stock: [`Stock must be a whole number from 0 to ${MAX_STOCK.toLocaleString("en-ZA")}.`] } };
+  }
+  return {
+    ok: true,
+    pricing: {
+      priceInCents,
+      variants: [{ size: PLACEHOLDER_OPTION, stock: singleStock }],
+      hasRealSizes: false,
+    },
+  };
+}
+
+/** The size chips, as variants to save. Empty when the seller added none. */
+function parseListingSizes(
+  raw: string,
+): { ok: true; variants: ListingVariantDraft[] } | { ok: false; fieldErrors: Record<string, string[]> } {
   let rawSizes: unknown = [];
-  if (raw.sizes.trim() !== "") {
+  if (raw.trim() !== "") {
     try {
-      rawSizes = JSON.parse(raw.sizes);
+      rawSizes = JSON.parse(raw);
     } catch {
       return { ok: false, fieldErrors: { sizes: ["Sizes could not be read. Add them again."] } };
     }
@@ -141,23 +273,7 @@ export function parseListingPricing(raw: {
     }
     variants.push({ size: label, stock: parsedStock });
   }
-
-  if (variants.length > 0) {
-    return { ok: true, pricing: { priceInCents, variants, hasRealSizes: true } };
-  }
-
-  const singleStock = parseStock(raw.stock);
-  if (singleStock === null) {
-    return { ok: false, fieldErrors: { stock: [`Stock must be a whole number from 0 to ${MAX_STOCK.toLocaleString("en-ZA")}.`] } };
-  }
-  return {
-    ok: true,
-    pricing: {
-      priceInCents,
-      variants: [{ size: PLACEHOLDER_OPTION, stock: singleStock }],
-      hasRealSizes: false,
-    },
-  };
+  return { ok: true, variants };
 }
 
 // ── Photo ───────────────────────────────────────────────────
@@ -241,12 +357,13 @@ export interface ListingReadiness {
  */
 export function draftListingReadiness(input: {
   hasPhoto: boolean;
+  /** The price field as typed; read with parseRandPrice. */
   priceInRands: string;
   totalStock: number;
   description: string;
   hasMarketplaceCategory: boolean;
 }): ListingReadiness {
-  const price = Number.parseFloat(input.priceInRands);
+  const hasPrice = parseRandPrice(input.priceInRands).status === "ok";
   const descriptionLength = input.description.trim().length;
   const remaining = Math.max(0, MIN_LISTING_DESCRIPTION_LENGTH - descriptionLength);
 
@@ -255,7 +372,7 @@ export function draftListingReadiness(input: {
     {
       key: "price",
       label: "Price",
-      done: Number.isFinite(price) && price > 0,
+      done: hasPrice,
       missing: "Add a price above R0",
     },
     { key: "stock", label: "Stock", done: input.totalStock > 0, missing: "Add at least 1 in stock" },
@@ -284,4 +401,62 @@ export function draftListingReadiness(input: {
     missing,
     ready: missing.length === 0,
   };
+}
+
+// ── What the create screen submits ──────────────────────────
+
+/** Everything the create screen shows, as it shows it. */
+export interface ListingFormValues {
+  name: string;
+  description: string;
+  /** The price field as typed. */
+  priceInRands: string;
+  /** The single stock field. Only sent when there are no sizes, as only then is it on screen. */
+  stock: string;
+  sizes: { size: string; stock: string }[];
+  globalCategoryId: string;
+  categoryId: string;
+  option1Label: string;
+  option2Label: string;
+  minWholesaleQty: string;
+  wholesaleOnly: boolean;
+  isActive: boolean;
+  aiGenerated: boolean;
+  photo: ListingPhoto | null;
+}
+
+/**
+ * The FormData createProductAction receives, built from the screen's
+ * state rather than read back from the DOM.
+ *
+ * WHY: React 19 resets a `<form action={fn}>` after every submission,
+ * including one that comes back with an error. A reset puts controlled
+ * checkboxes and selects back to the values they were first rendered
+ * with, without telling React, so a retry could publish a listing the
+ * seller had switched off or drop the category they picked. Building
+ * the data from state means a retry sends exactly what is on screen.
+ */
+export function listingFormData(values: ListingFormValues): FormData {
+  const form = new FormData();
+  form.set("name", values.name);
+  form.set("description", values.description);
+  form.set("priceInRands", values.priceInRands);
+  if (values.sizes.length > 0) {
+    form.set("sizes", JSON.stringify(values.sizes));
+  } else {
+    form.set("stock", values.stock);
+  }
+  form.set("globalCategoryId", values.globalCategoryId);
+  form.set("categoryId", values.categoryId);
+  form.set("option1Label", values.option1Label);
+  form.set("option2Label", values.option2Label);
+  form.set("minWholesaleQty", values.minWholesaleQty);
+  // Checkboxes: present as "on" when ticked, absent when not, as a browser sends them.
+  if (values.wholesaleOnly) form.set("wholesaleOnly", "on");
+  if (values.isActive) form.set("isActive", "on");
+  if (values.aiGenerated) form.set("aiGenerated", "on");
+  form.set("imageUrl", values.photo?.url ?? "");
+  form.set("imageKey", values.photo?.key ?? "");
+  form.set("imageName", values.photo?.name ?? "");
+  return form;
 }

@@ -2,13 +2,107 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   draftListingReadiness,
+  listingFormData,
   parseListingPhoto,
   parseListingPricing,
+  parseRandPrice,
   resolveListingStatus,
   MAX_CREATE_SIZES,
+  MAX_PRICE_CENTS,
+  SIZES_NEED_PRICE,
+  type ListingFormValues,
 } from "@/lib/products/create-listing";
 
 const noSizes = { stock: "", sizes: "" };
+
+// ── Reading a rand price ────────────────────────────────────
+
+const PRICES_IN_CENTS: [string, number][] = [
+  // One thousand five hundred, however it is written
+  ["1500", 150000],
+  ["1 500", 150000],
+  ["1 500", 150000], // non-breaking space, as en-ZA formatting writes it
+  ["1 500", 150000], // thin space
+  ["1,500", 150000],
+  ["1.500", 150000],
+  ["1500.00", 150000],
+  ["1500,00", 150000],
+  ["1,500.00", 150000],
+  ["1.500,00", 150000],
+  ["R1,500", 150000],
+  ["r1 500", 150000],
+  ["R 1 500,00", 150000],
+  ["R1,500.00", 150000],
+  ["  1500  ", 150000],
+  // One rand fifty
+  ["1,50", 150],
+  ["1.50", 150],
+  ["1.5", 150],
+  ["R1,50", 150],
+  // Everyday prices
+  ["149.99", 14999],
+  ["149,99", 14999],
+  ["0,50", 50],
+  ["12,345", 1234500],
+  ["999,999", 99999900],
+  ["999 999,00", 99999900],
+];
+
+for (const [typed, cents] of PRICES_IN_CENTS) {
+  test(`the price "${typed}" is ${cents} cents`, () => {
+    assert.deepEqual(parseRandPrice(typed), { status: "ok", cents });
+  });
+}
+
+test("a blank price is empty, not an error", () => {
+  assert.deepEqual(parseRandPrice(""), { status: "empty" });
+  assert.deepEqual(parseRandPrice("   "), { status: "empty" });
+});
+
+const UNREADABLE_PRICES = [
+  "0",
+  "0.00",
+  "-5",
+  "abc",
+  "12abc",
+  "1e3",
+  "150.", // a separator with nothing after it
+  ",5", // nothing before it
+  "1,5,0", // groups that are not thousands
+  "1.2.3",
+  "1.5000", // four digits after a single separator
+  "1,50.00", // a thousands group of two digits
+  "1.500.00", // a decimal point repeated
+  "0,500", // R0.50 or R500? A thousands group never starts with 0
+  "R",
+  "R-5",
+  "1000000", // over the R999 999 ceiling
+  "999 999,01",
+];
+
+for (const typed of UNREADABLE_PRICES) {
+  test(`the price "${typed}" is an error that names what was typed`, () => {
+    const result = parseRandPrice(typed);
+    assert.equal(result.status, "error");
+    assert.ok(
+      result.status === "error" && result.message.includes(`"${typed.trim()}"`),
+      `message should quote "${typed}": ${result.status === "error" ? result.message : ""}`,
+    );
+  });
+}
+
+test("the price ceiling matches the variant schema (R999 999)", () => {
+  assert.equal(MAX_PRICE_CENTS, 999_999 * 100);
+  assert.equal(parseRandPrice("999999").status, "ok");
+  assert.equal(parseRandPrice("999999.01").status, "error");
+});
+
+test("zero and negative prices say why, not just that they are wrong", () => {
+  const zero = parseRandPrice("0");
+  assert.ok(zero.status === "error" && /above R0/.test(zero.message));
+  const negative = parseRandPrice("-5");
+  assert.ok(negative.status === "error" && /below zero/.test(negative.message));
+});
 
 // ── Pricing ─────────────────────────────────────────────────
 
@@ -34,11 +128,40 @@ test("a comma decimal is read as cents, not silently truncated", () => {
 });
 
 test("prices that are not plain rand amounts are rejected", () => {
-  for (const bad of ["0", "0.00", "-1", "R150", "12abc", "1e3", "1000000"]) {
+  for (const bad of ["0", "0.00", "-1", "12abc", "1e3", "1000000", "1,5,0", "150."]) {
     const result = parseListingPricing({ priceInRands: bad, ...noSizes });
     assert.equal(result.ok, false, `"${bad}" should be rejected`);
     assert.ok(!result.ok && result.fieldErrors.priceInRands?.[0]);
   }
+});
+
+test("a thousands separator is never read as a decimal point", () => {
+  // The bug this guards: "1,500" used to become "1,50" and save as R1.50.
+  for (const typed of ["1,500", "R1,500.00", "1 500", "1.500,00"]) {
+    const result = parseListingPricing({ priceInRands: typed, ...noSizes });
+    assert.equal(result.ok && result.pricing?.priceInCents, 150000, typed);
+  }
+});
+
+test("sizes without a price are a price error, not silently dropped", () => {
+  const sizes = JSON.stringify([
+    { size: "S", stock: "2" },
+    { size: "M", stock: "5" },
+  ]);
+  for (const priceInRands of ["", "   "]) {
+    const result = parseListingPricing({ priceInRands, stock: "", sizes });
+    assert.deepEqual(result, { ok: false, fieldErrors: { priceInRands: [SIZES_NEED_PRICE] } });
+  }
+});
+
+test("sizes are checked even when there is no price", () => {
+  const result = parseListingPricing({ priceInRands: "", stock: "", sizes: "not json" });
+  assert.ok(!result.ok && result.fieldErrors.sizes?.[0]);
+});
+
+test("only blank size chips and no price is still a plain draft", () => {
+  const result = parseListingPricing({ priceInRands: "", stock: "", sizes: JSON.stringify([{ size: " ", stock: "1" }]) });
+  assert.deepEqual(result, { ok: true, pricing: null });
 });
 
 test("stock must be a whole number when there are no sizes", () => {
@@ -199,10 +322,79 @@ test("a short description says how many characters are left", () => {
 });
 
 test("a zero or unreadable price is not a price", () => {
-  for (const priceInRands of ["0", "abc", "-4"]) {
+  for (const priceInRands of ["0", "abc", "-4", "1,5,0", "150."]) {
     const readiness = draftListingReadiness({ ...complete, priceInRands });
     assert.equal(readiness.items.find((item) => item.key === "price")?.done, false, priceInRands);
   }
+});
+
+test("readiness reads the price the way the server does", () => {
+  for (const priceInRands of ["1,500", "R1 500", "1,50"]) {
+    const readiness = draftListingReadiness({ ...complete, priceInRands });
+    assert.equal(readiness.items.find((item) => item.key === "price")?.done, true, priceInRands);
+  }
+});
+
+// ── What the create screen submits ──────────────────────────
+
+const SCREEN: ListingFormValues = {
+  name: "Red Fleece Hoodie",
+  description: "Soft fleece hoodie with a kangaroo pocket.",
+  priceInRands: "R1,500",
+  stock: "4",
+  sizes: [],
+  globalCategoryId: "clx0global0000000000000001",
+  categoryId: "clx0shopcat000000000000001",
+  option1Label: "Size",
+  option2Label: "Color",
+  minWholesaleQty: "6",
+  wholesaleOnly: true,
+  isActive: false,
+  aiGenerated: true,
+  photo: { url: "https://utfs.io/f/abc123", key: "abc123", name: "hoodie.jpg" },
+};
+
+test("the submitted form data is exactly what the screen shows", () => {
+  const form = listingFormData(SCREEN);
+  assert.deepEqual(Object.fromEntries(form.entries()), {
+    name: "Red Fleece Hoodie",
+    description: "Soft fleece hoodie with a kangaroo pocket.",
+    priceInRands: "R1,500",
+    stock: "4",
+    globalCategoryId: "clx0global0000000000000001",
+    categoryId: "clx0shopcat000000000000001",
+    option1Label: "Size",
+    option2Label: "Color",
+    minWholesaleQty: "6",
+    wholesaleOnly: "on",
+    aiGenerated: "on",
+    imageUrl: "https://utfs.io/f/abc123",
+    imageKey: "abc123",
+    imageName: "hoodie.jpg",
+  });
+  // Switched off on screen → not sent, exactly as an unticked checkbox.
+  assert.equal(form.has("isActive"), false);
+});
+
+test("toggles and categories follow the screen on every submit, not the first render", () => {
+  // A retry after an error: the seller switched the listing back on and
+  // cleared both categories. Nothing from the earlier submit leaks in.
+  const retry = listingFormData({ ...SCREEN, isActive: true, wholesaleOnly: false, globalCategoryId: "", categoryId: "" });
+  assert.equal(retry.get("isActive"), "on");
+  assert.equal(retry.has("wholesaleOnly"), false);
+  assert.equal(retry.get("globalCategoryId"), "");
+  assert.equal(retry.get("categoryId"), "");
+});
+
+test("sizes replace the single stock field in the submitted data", () => {
+  const sizes = [
+    { size: "S", stock: "2" },
+    { size: "M", stock: "" },
+  ];
+  const form = listingFormData({ ...SCREEN, sizes, photo: null });
+  assert.equal(form.get("sizes"), JSON.stringify(sizes));
+  assert.equal(form.has("stock"), false, "the stock field is not on screen once sizes exist");
+  assert.equal(form.get("imageUrl"), "");
 });
 
 // ── Shop-level gate ─────────────────────────────────────────

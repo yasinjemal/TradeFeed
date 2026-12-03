@@ -17,8 +17,8 @@ import { formatZAR } from "@/components/tf/format";
 
 export interface TfBuyersSeeProps {
   name: string;
-  /** Raw price field value, in rands. */
-  priceInRands: string;
+  /** The price as parseRandPrice reads the field, in cents; null when there is none. */
+  priceInCents: number | null;
   /** Local preview or CDN URL of the chosen photo. */
   imageUrl: string | null;
   shopName: string;
@@ -34,7 +34,7 @@ export interface TfBuyersSeeProps {
 
 export function TfBuyersSee({
   name,
-  priceInRands,
+  priceInCents,
   imageUrl,
   shopName,
   optionLabel,
@@ -43,8 +43,8 @@ export function TfBuyersSee({
   visible,
   className,
 }: TfBuyersSeeProps) {
-  const price = Number.parseFloat(priceInRands.replace(",", "."));
-  const hasPrice = Number.isFinite(price) && price > 0;
+  const hasPrice = priceInCents !== null && priceInCents > 0;
+  const price = hasPrice ? priceInCents / 100 : 0;
   const title = name.trim();
   const soldOut = totalStock <= 0;
 

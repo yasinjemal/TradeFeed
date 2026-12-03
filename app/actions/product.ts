@@ -64,6 +64,8 @@ type ActionResult = {
   imageId?: string;
   /** How many buyable options (sizes) were saved. */
   variantCount?: number;
+  /** The price the options were saved with, in cents. Absent when no option was saved. */
+  priceInCents?: number;
 };
 
 export type ProductActionResult = ActionResult;
@@ -251,7 +253,9 @@ async function resolveShopAccess(
  * `draftReason`. `photo` says whether the picked photo is attached.
  *
  * FormData (beyond the product fields):
- *   priceInRands  one price for every option; blank saves a draft
+ *   priceInRands  one price for every option, read by parseRandPrice
+ *                 ("1,500" is R1 500, "1,50" is R1.50); blank saves a
+ *                 draft, but not with sizes: those need a price
  *   stock         stock when there are no sizes (blank → 1)
  *   sizes         JSON [{ size, stock }] — one option per size
  *   imageUrl / imageKey / imageName  the already-uploaded CDN photo
@@ -455,6 +459,7 @@ export async function createProductAction(
       photo,
       ...(imageId && { imageId }),
       variantCount,
+      ...(pricing && variantCount > 0 && { priceInCents: pricing.priceInCents }),
       ...(draftReason === "missing_price" && {
         warning: "Price is required to publish. Your product was saved as a draft — add a price to go live.",
       }),

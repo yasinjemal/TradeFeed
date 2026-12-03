@@ -25,8 +25,8 @@ export interface TfAddProductResultProps {
   catalogUrl: string;
   productId: string;
   name: string;
-  /** Raw price field value in rands, as submitted. */
-  priceInRands: string;
+  /** The price the server saved, in cents. Absent when no option was saved. */
+  priceInCents?: number;
   status: ListingStatus;
   draftReason?: DraftReason;
   photo: PhotoOutcome;
@@ -34,6 +34,8 @@ export interface TfAddProductResultProps {
   uploadedPhoto: ListingPhoto | null;
   imageId?: string;
   variantCount: number;
+  /** How many sizes the seller added on the form, saved or not. */
+  sizeCount: number;
   isFirstProduct: boolean;
   onAddAnother: () => void;
 }
@@ -59,13 +61,14 @@ export function TfAddProductResult({
   catalogUrl,
   productId,
   name,
-  priceInRands,
+  priceInCents,
   status,
   draftReason,
   photo: initialPhoto,
   uploadedPhoto,
   imageId,
   variantCount,
+  sizeCount,
   isFirstProduct,
   onAddAnother,
 }: TfAddProductResultProps) {
@@ -78,13 +81,20 @@ export function TfAddProductResult({
   const live = status === "live";
   const title = name.trim() || "Your product";
   const editHref = `/dashboard/${shopSlug}/products/${productId}`;
-  const price = Number.parseFloat(priceInRands.replace(",", "."));
   const draft = DRAFT_COPY[draftReason ?? "missing_price"];
 
+  // What the server saved, not a re-reading of the form.
   const facts = [
-    Number.isFinite(price) && price > 0 && variantCount > 0 ? formatZAR(price) : null,
+    priceInCents && priceInCents > 0 && variantCount > 0 ? formatZAR(priceInCents / 100) : null,
     variantCount > 1 ? `${variantCount} options` : null,
   ].filter(Boolean);
+  // With no option saved, say plainly what is missing from the listing.
+  const notSaved =
+    variantCount === 0
+      ? sizeCount > 0
+        ? "Not saved: the price, sizes and stock."
+        : "Not saved: the price and stock."
+      : null;
 
   const retryPhoto = () => {
     if (!uploadedPhoto) return;
@@ -122,9 +132,12 @@ export function TfAddProductResult({
         <p className="mx-auto mt-2 max-w-sm text-sm leading-relaxed text-tf-stone-600">
           {live ? "Buyers can see it on your catalogue now." : draft.body}
         </p>
-        {live && facts.length > 0 && (
-          <p className="mt-2 text-sm font-medium tabular-nums text-tf-ink">{facts.join(" · ")}</p>
+        {facts.length > 0 && (
+          <p className="mt-2 text-sm font-medium tabular-nums text-tf-ink">
+            {live ? facts.join(" · ") : `Saved with ${facts.join(" · ")}`}
+          </p>
         )}
+        {!live && notSaved && <p className="mt-2 text-sm font-medium text-tf-ink">{notSaved}</p>}
 
         {!live && (
           <div className="mt-5">
